@@ -1,0 +1,721 @@
+/*
+  LiquidCrystal Library - Hello World
+
+ Demonstrates the use a 16x2 LCD display.  The LiquidCrystal
+ library works with all LCD displays that are compatible with the
+ Hitachi HD44780 driver. There are many of them out there, and you
+ can usually tell them by the 16-pin interface.
+
+ This sketch prints "Hello World!" to the LCD
+ and shows the time.
+
+ This example code is in the public domain.
+
+ http://www.arduino.cc/en/Tutorial/LiquidCrystalHelloWorld
+
+*/
+
+// 1.0 - Beginnings/Alpha
+// 2.0-2.7 - Final touches
+// 3.0 - First full release
+/*
+3.01 - Fixed Main (No return option)
+3.1 - Added sleep function
+3.2 - A1 pin is now handling backlight of LCD
+3.3 - Loading increased due to relay delay (so rhyme)
+3.4 - New shit (settings) for relay controllign :3
+3.5 - Bugfixes (too early sleep mode, items list max)
+3.5a - Another bugfix (sleep modifier change)
+3.6 - Small fixes in menu, backlight works on setup
+3.7 - ADMIN MODEEEEEE
+3.71 - Admin passwords can be changed now WOWOWOOWOWOW yay
+3.72 - All fixes. End of today work. (menu and res_pass bugfixes, added Hz editor > advanced)
+3.73 - One attempt bug
+3.74 - A lot of new shit prob (spoiler: bugfixes only)
+*/
+
+String version = "3.75"; // Accepted format: X.Y, X.YZ or XY.Z
+int state = 0;
+unsigned long elapsed = 0;
+String timeStr = "";
+
+String gTemp;
+String bTemp;
+String gHum;
+String bHum;
+
+int hours = 0;
+int minutes = 0;
+int seconds = 0;
+
+unsigned long startMillis = 0;
+
+// include the library code:
+#include <LiquidCrystal.h>
+#include "DHT.h"
+#include <avr/wdt.h>  // works on Uno, Nano, Mega (ATmega-based boards)
+
+#define DHTPIN 5
+#define DHTTYPE DHT22
+DHT dht(DHTPIN, DHTTYPE);
+
+#define RELAY_PIN A0
+bool sleeping=false;
+
+
+// initialize the library by associating any needed LCD interface pin
+// with the arduino pin number it is connected to
+const int rs = 13, en = 11, d4 = 6, d5 = 2, d6 = 10, d7 = 7;
+LiquidCrystal lcd(rs, en, d4, d5, d6, d7);
+
+// ----------- SETTINGS --------------
+String settings_tempState="*C"; //*C is degrees (default), F is fahre..
+int settings_safeTempC = 25; // BELOW 25 (default) IS SAFE
+int settings_safeTempF = settings_safeTempC * 1.8 + 32; // BELOW X (default) IS SAFE
+int settings_safeHum = 60; // BELOW 60 (default) IS SAFE
+
+int settings_sleepToggle = true; // yes by default
+int settings_sleepCooldown = 5; // 5 minutes by default
+
+bool admin = false;
+String admin_pass = "0000";
+
+int hz = 200; // delay between rendering new frame
+
+void safeRestart() {
+  wdt_enable(WDTO_15MS); // enable watchdog, reset after 15ms
+  while (1) {}            // wait for it to trigger
+}
+
+int pass1 = 0;
+int pass2 = 0;
+int pass3 = 0;
+int pass4 = 0;
+int index = 1;
+
+void setup() {
+  Serial.begin(9600);
+  Serial.println("BEGIN AT 9600");
+  pinMode(8, INPUT); // PILOT OUTPUT
+  pinMode(3, INPUT); // BUTTON 1 OUTPUT
+  pinMode(4, INPUT); // BUTTON 2 OUTPUT
+  pinMode(9, OUTPUT); // WARNING LED
+  pinMode(12, OUTPUT); // AllGoodTM LED
+  pinMode(A1, OUTPUT); // LCD Backlight
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN, HIGH);
+  Serial.println("BEGIN: DHT22");
+  dht.begin();
+  Serial.println("BEGIN: LCD1602");
+  lcd.begin(16, 2);
+  Serial.println("Showed 'LOADING' state");
+  for (int i = 1; i < 7; i++) {
+    lcd.clear();
+    lcd.print("DHT22 V");
+    lcd.print(version);
+    lcd.setCursor(0, 1);
+    lcd.print("Loading... ");
+    lcd.print(i);
+    lcd.print("/7");
+    delay(700);
+    if (i>4) {
+      digitalWrite(A1, HIGH);
+    }
+  }
+  Serial.println("Finished 'LOADING' state");
+  Serial.println("LOADED ALL COMPONENTS. \n");
+  startMillis = millis();
+  state = 1;
+}
+
+// INSERT ALL COOL FUNCTIONS BELOW (the above one is also cool)
+
+String formatTime(unsigned long secs) {
+  unsigned long h = secs / 3600;
+  unsigned long m = (secs % 3600) / 60;
+  unsigned long s = secs % 60;
+  char buf[12];
+  snprintf(buf, sizeof(buf), "%02lu:%02lu:%02lu", h, m, s);
+  return String(buf);
+}
+
+void printData(float temp, float humidity) {
+  //Serial.print("Temperature: ");
+  //Serial.println(temp);
+  //Serial.print("Humidity: ");
+  //Serial.println(humidity);
+
+  lcd.print("T:");
+  lcd.print(temp, 1);
+  if (settings_tempState == "*C") {
+    lcd.print("C  H:");
+  } else {
+    lcd.print("F  H:");
+  }
+  lcd.print(humidity,1);
+  lcd.print("%");
+}
+
+void MainState() {
+  if (digitalRead(8) == HIGH) {
+    lcd.print("DHT_V");
+    lcd.print(version);
+    lcd.print(" P_Con");
+  } else {
+    lcd.print("DHT_V");
+    lcd.print(version);
+  }
+  lcd.setCursor(0, 1);
+
+  float hum = dht.readHumidity();
+  float tempDeg = (settings_tempState == "*C") ? dht.readTemperature() : dht.readTemperature(true);
+
+  if (isnan(tempDeg) || isnan(hum)) {
+    Serial.print("Failed to read from DHT sensor!");
+    return;
+  }
+
+  printData(tempDeg, hum);
+}
+
+
+// This shit will take me a long time (it will be worth it fr)
+String menuState = "MENU";
+int menuItem = 0;
+int maxItem = 0;
+
+String MenuItemHandler(String mState, int mItem) {
+  if (mState == "MENU")
+  {
+    switch (mItem) {
+      case 0: return "MAIN";
+      case 1: return "SETTINGS";
+      case 2: return "ADVANCED";
+      case 3: return "INFORMATIONS";
+      case 4: return "RETURN";
+      default: return "N/A";
+    }
+  } else if (mState == "MAIN") {
+    switch (mItem) {
+      case 0: return "Temperature: " + settings_tempState;
+      case 1: {
+        String result = "Elapsed ";
+        if (hours < 10) result += "0";
+        result += hours;
+        result += ":";
+        if (minutes < 10) result += "0";
+        result += minutes;
+        result += ":";
+        if (seconds < 10) result += "0";
+        result += seconds;
+        return result;
+      }
+      case 2: return "Version " + version;
+      default: return "RETURN";
+    }
+  } else if (mState == "SETTINGS") {
+    switch (mItem) {
+      case 0:
+        if (settings_tempState == "F") {
+          return String("Safe Temp: ") + String(settings_safeTempF) + String(" F");
+        }
+        return String("Safe Temp: ") + String(settings_safeTempC) + String("*C");
+      case 1:
+        return String("Safe Hum: ") + String(settings_safeHum) + String("%");
+      case 2:
+        String sleepToggled = (settings_sleepToggle) ? "YES" : "NO";
+        return "Sleep Mod: " + sleepToggled; // as in sleep mode
+      default:
+        return "RETURN";
+    }
+  } else if (mState == "ADVANCED") {
+    switch (mItem) {
+      case 0: return "Sleep";
+      case 1: return "Restart OS";
+      case 2:
+        return String("Sleep Mod: ") + String(settings_sleepCooldown); // as in Sleep modifier, easy right? XD
+      case 3:
+        return "Change pass";
+      case 4:
+        return String("Hz: ") + String(hz);
+      default: return "RETURN";
+    }
+  } else if (mState == "INFORMATIONS") {
+    switch (mItem) {
+      case 0: return "gTemp: " + gTemp;
+      case 1: return "bTemp: " + bTemp;
+      case 2: return "gHum: " + gHum;
+      case 3: return "bHum: " + bHum;
+      case 4: return "Alive " + timeStr;
+      default: return "RETURN";
+    }
+  }
+  return "E:INVALID_STAT";
+}
+
+// This function contains every code to execute for every (I mean literally EVERY) item.
+void MenuItemExecutor(String mState, int mItem) {
+  // This shit is so cool it is a pain. Explanation above:
+  // Guess what, C++ switch works only on INTs. We are soooo fucked.
+
+  String handler = MenuItemHandler(mState, mItem);
+  Serial.print("MI_Exec: Executing case for ");
+  Serial.println(handler);
+
+  // ------ ROOT SECTION -------------
+  if (MenuItemHandler(mState, mItem) == "MAIN") {
+    menuState = "MAIN";
+  } 
+  else
+  if (MenuItemHandler(mState, mItem) == "SETTINGS") {
+    menuState = "SETTINGS";
+  } 
+  else
+  if (MenuItemHandler(mState, mItem) == "ADVANCED") {
+    if (admin) {
+      menuState = "ADVANCED";
+    } else {
+      state = 3;
+    }
+  } 
+  else
+  if (MenuItemHandler(mState, mItem) == "INFORMATIONS") {
+    menuState = "INFORMATIONS";
+  } 
+  else
+  // ----------- MAIN SECTION -----------
+  if (MenuItemHandler(mState, mItem) == "Temperature: *C") {
+    settings_tempState = "F";
+  } 
+  else
+  if (MenuItemHandler(mState, mItem) == "Temperature: F") {
+    settings_tempState = "*C";
+  } 
+  // ----------- SETTINGS SECTION --------
+  else
+  if (mState == "SETTINGS") {
+    if (mItem == 0) {
+      if (settings_tempState == "F") 
+      {
+        settings_safeTempF += 1;
+        if (settings_safeTempF > 95) {
+          settings_safeTempF = 68; // reset point
+        }
+        settings_safeTempC = (settings_safeTempF - 32) * 5.0 / 9.0;
+      } 
+      else 
+      {
+        settings_safeTempC += 1;
+        if (settings_safeTempC > 35) {
+          settings_safeTempC = 20; // reset point
+        }
+        settings_safeTempF = settings_safeTempC * 1.8 + 32;
+      }
+    }
+    else if (mItem == 1) {
+      // Humidity
+      settings_safeHum += 1;
+      if (settings_safeHum >= 100) {
+        settings_safeHum = 10;
+      }
+    } else if (mItem == 2) {
+      if (settings_sleepToggle) {
+        settings_sleepToggle = false;
+      } else {
+        settings_sleepToggle = true;
+      }
+    }
+  }
+  // ----------- ADVANCED ZONE ----------
+  else 
+  if (MenuItemHandler(mState, mItem) == "Restart OS") {
+    lcd.clear();
+    lcd.print("RESTARTING IN");
+    lcd.setCursor(0,1);
+    lcd.print("PROGRESS...");
+    delay(1500);
+    safeRestart();
+  }
+  else
+  if (MenuItemHandler(mState, mItem) == "Sleep") {
+    digitalWrite(RELAY_PIN, LOW);
+    sleeping = 1;
+    state = 1;
+  }
+  else
+  if (mState == "ADVANCED" && mItem == 2) {
+    if (settings_sleepCooldown == 999) {
+      settings_sleepCooldown = 1;
+    }
+    else if (settings_sleepCooldown >= 30) {
+      settings_sleepCooldown += 15;
+    } 
+    else if (settings_sleepCooldown >= 10) {
+      settings_sleepCooldown += 5;
+    } 
+    else {
+      settings_sleepCooldown += 1;
+    }
+    if (settings_sleepCooldown > 120) {
+      settings_sleepCooldown = 999;
+    }
+  }
+  else
+  if (MenuItemHandler(mState, mItem) == "Change pass") 
+  {
+    index = 1;
+    pass1 = 0;
+    pass2 = 0;
+    pass3 = 0;
+    pass4 = 0;
+    state = 4; // Change password state
+  }
+  else
+  if (mState == "ADVANCED" && mItem == 4) // Hz Edit
+  {
+    hz += 10;
+    if (hz > 1000) hz = 200;
+  }
+
+  Serial.println("MI_Exec: End.");
+}
+
+void MenuState() {
+  if (menuState == "MAIN") maxItem = 3;
+  else if (menuState == "SETTINGS") maxItem = 3;
+  else if (menuState == "ADVANCED") maxItem = 5;
+  else if (menuState == "INFORMATIONS") maxItem = 5;
+  else maxItem = 4; // MENU
+  lcd.print(menuState);
+  if (menuState != "MENU") {
+    // LEGACY
+    lcd.setCursor(13, 0);
+    lcd.print(menuItem);
+    lcd.print("/");
+    lcd.print(maxItem);
+    lcd.setCursor(0, 1);
+    lcd.print(MenuItemHandler(menuState, menuItem));
+  } else {
+    lcd.setCursor(13, 1);
+    lcd.print(menuItem);
+    lcd.print("/");
+    lcd.print(maxItem);
+    lcd.setCursor(0, 1);
+    lcd.print(MenuItemHandler(menuState, menuItem));
+    lcd.setCursor(11, 0);
+    lcd.print("V");
+    lcd.print(version);
+  }
+  
+}
+
+int lastUsed = 0;
+
+void PasswordState() {
+  // Password State
+  if (lastUsed <= 150) {
+    lcd.clear();
+    lcd.print("Too many");
+    lcd.setCursor(0, 1);
+    lcd.print("attempts...");
+    delay(1500);
+    index = 0;
+    state = 2;
+  }else if (index > 4) {
+    // Validate password
+    String pass = String(pass1) + String(pass2) + String(pass3) + String(pass4);
+    if (pass == admin_pass) {
+      admin = true;
+      lcd.clear();
+      lcd.print("Access Granted");
+      delay(500);
+      lcd.setCursor(0, 1);
+      lcd.print("Welcome ISOPL!");
+      delay(1500);
+      state = 2;
+      menuState = "ADVANCED";
+    } else {
+      lcd.clear();
+      lcd.print("Access Denied");
+      delay(200);
+      lcd.setCursor(0, 1);
+      lcd.print("Try again");
+      delay(1500);
+      index = 0;
+      state = 2;
+      lastUsed = 0;
+    }
+  }
+  String sp1 = (index == 1) ? ">" : " ";
+  String sp2 = (index == 2) ? ">" : " ";
+  String sp3 = (index == 3) ? ">" : " ";
+  String sp4 = (index == 4) ? ">" : " ";
+  lcd.print("Enter Password");
+  lcd.setCursor(0, 1);
+  lcd.print("PASS: " + sp1 + String(pass1) + sp2 + String(pass2) + sp3 + String(pass3) + sp4 + String(pass4));
+}
+
+String passOrig;
+
+int secondStep = 0;
+void ChangePasswordState() {
+  // Password State
+  String sp1 = (index == 1) ? ">" : " ";
+  String sp2 = (index == 2) ? ">" : " ";
+  String sp3 = (index == 3) ? ">" : " ";
+  String sp4 = (index == 4) ? ">" : " ";
+
+  if (index > 4 && secondStep == 0) {
+    passOrig = String(pass1) + String(pass2) + String(pass3) + String(pass4);
+    secondStep = 1;
+    index = 0;
+    pass1 = 0;
+    pass2 = 0;
+    pass3 = 0;
+    pass4 = 0;
+  }
+  if (index > 4 || secondStep == 1) {
+    // Validate password
+    if (index > 4) {
+      String passRepeat = String(pass1) + String(pass2) + String(pass3) + String(pass4);
+      // Validate both
+      if (passOrig == passRepeat) {
+        admin_pass = passRepeat;
+        lcd.clear();
+        lcd.print("Password Set.");
+        delay(1500);
+        admin = 0;
+        state = 1;
+        secondStep = 0;
+      } else {
+        lcd.clear();
+        lcd.print("Not matching");
+        lcd.setCursor(0, 1);
+        lcd.print("pass. Exiting..");
+        delay(1500);
+        state = 1;
+      }
+    }
+    sp1 = (index == 1) ? ">" : " ";
+    sp2 = (index == 2) ? ">" : " ";
+    sp3 = (index == 3) ? ">" : " ";
+    sp4 = (index == 4) ? ">" : " ";
+    lcd.print("Re-type Password");
+    lcd.setCursor(0, 1);
+    lcd.print("PASS: " + sp1 + String(pass1) + sp2 + String(pass2) + sp3 + String(pass3) + sp4 + String(pass4));
+  } else {
+    secondStep = 0;
+    lcd.print("Enter Password");
+    lcd.setCursor(0, 1);
+    lcd.print("PASS: " + sp1 + String(pass1) + sp2 + String(pass2) + sp3 + String(pass3) + sp4 + String(pass4));
+  }
+}
+
+int lastClicked = 0;
+int forceSleep = 0;
+
+void loop() {
+  unsigned long now = millis();
+  unsigned long secs = (now - startMillis) / 1000UL;
+  elapsed = secs;
+  hours = secs / 3600;
+  minutes = (secs % 3600) / 60;
+  seconds = secs % 60;
+  timeStr = formatTime(secs);
+
+  if (lastClicked == (5*60)*5) // 5 minutes
+  {
+    digitalWrite(RELAY_PIN, LOW);
+    sleeping = 1;
+    state = 1;
+  }
+
+  if (sleeping) 
+  {
+    digitalWrite(A1, LOW);
+  } 
+  else 
+  {
+    digitalWrite(A1, HIGH);
+  }
+
+  // INIT LOOP SHIT
+  lcd.clear();
+  lcd.setCursor(0, 0);
+
+  //Serial.print("BUTTON 1 ' ");
+  //Serial.println(digitalRead(3));
+  //Serial.print("BUTTON 2 ' ");
+  //Serial.println(digitalRead(4));
+
+  // END OF INIT LOOP SHIT (not touchable)
+
+  if (state == 1) 
+  {
+    // The first shit
+    MainState();
+  } 
+  else if (state == 2) 
+  {
+    MenuState();
+  } 
+  else if (state == 3)
+  {
+    if (elapsed < 30) {
+      lcd.clear();
+      lcd.print("Cannot continue");
+      lcd.setCursor(0, 1);
+      lcd.print("ERR: FreshConn4");
+      delay(5000);
+      state = 1;
+    } else {
+      PasswordState();
+    }
+  }
+  else if (state == 4)
+  {
+    ChangePasswordState();
+  }
+  else 
+  {
+    state = 1;
+    Serial.print("Unknown state detected. Returning 1...");
+  }
+
+  if (digitalRead(3) == HIGH && digitalRead(4) == HIGH) {
+    forceSleep += 1;
+    if (forceSleep == 6) sleeping = 1;
+    if (menuState == "MENU") {
+      state = 1;
+    } else {
+      menuState = "MENU";
+    }
+    delay(500);
+  } 
+  else if (digitalRead(3) == HIGH) 
+  { // FIRST BUTTON
+    lastClicked = 0;
+    if (sleeping) {
+      digitalWrite(RELAY_PIN, HIGH);
+      sleeping = false;
+      delay(500);
+      lcd.begin(16, 2);
+      lcd.clear();
+      lcd.print("Loading previous");
+      delay(500);
+      digitalWrite(A1, HIGH);
+      delay(200);
+      lcd.setCursor(0, 1);
+      lcd.print("state...");
+      delay(1500);
+    }
+    else if (state == 1) {
+      state = 2;
+      menuState = "MENU";
+    } else if (state == 2) {
+      if (menuItem == maxItem) { // IF RETURN
+        menuItem = 0;
+        if (menuState == "MENU") {
+          state = 1;
+        } else {
+          menuState = "MENU";
+          delay(200);
+        }
+      } else { // other item = other code
+        bool t=false;
+        if (menuState == "MENU") {
+          t=true;
+        }
+        MenuItemExecutor(menuState, menuItem);
+        if (t) {
+          menuItem = 0;
+          delay(200);
+        }
+      }
+      
+    } else if (state == 3 || state == 4) {
+      switch (index) {
+        case 1:
+          pass1 += 1;
+          if (pass1 >= 10) pass1 = 0;
+          break;
+        case 2:
+          pass2 += 1;
+          if (pass2 >= 10) pass2 = 0;
+          break;
+        case 3:
+          pass3 += 1;
+          if (pass3 >= 10) pass3 = 0;
+          break;
+        case 4:
+          pass4 += 1;
+          if (pass4 >= 10) pass4 = 0;
+          break;
+      }
+    }
+  } else {
+    forceSleep = 0;
+  }
+  if (digitalRead(4) == HIGH) 
+  {
+    if (state == 2) {
+      if (menuItem >= maxItem) {
+        menuItem = 0;
+      } else {
+        menuItem += 1;
+      }
+    } else if (state == 3 || state == 4) {
+      index+=1;
+    }
+  }
+  else {
+    forceSleep = 0;
+  }
+
+  float hum = dht.readHumidity();
+  float tempDeg = (settings_tempState == "*C") ? dht.readTemperature() : dht.readTemperature(true);
+  bool warn=false;
+  if (settings_tempState == "*C") {
+    tempDeg = dht.readTemperature();
+    if (tempDeg > settings_safeTempC) {
+      warn=true;
+    }
+  } else {
+    tempDeg = dht.readTemperature(true);
+    if (tempDeg > settings_safeTempF) {
+      warn=true;
+    }
+  }
+
+  bool tempWarn = false;
+  bool humWarn  = false;
+
+  if (!isnan(tempDeg)) {
+    if (settings_tempState == "*C") tempWarn = (tempDeg > settings_safeTempC);
+    else tempWarn = (tempDeg > settings_safeTempF);
+  }
+
+  if (!isnan(hum)) {
+    humWarn = (hum > settings_safeHum);
+  }
+
+  if (tempWarn) bTemp = timeStr; else gTemp = timeStr;
+  if (humWarn)  bHum  = timeStr; else gHum  = timeStr;
+
+  if (tempWarn || humWarn) {
+    digitalWrite(9, HIGH);
+    digitalWrite(12, LOW);
+  } else {
+    digitalWrite(9, LOW);
+    digitalWrite(12, HIGH);
+  }
+
+  if (state == 1) {
+    delay(hz);
+  } else {
+    delay(200);
+  }
+  lastClicked += 1; // 5 = 1 second.. EDIT: Due to admin update, you should check out Hz value (by hovering on it)
+  lastUsed += 1;
+}
+
